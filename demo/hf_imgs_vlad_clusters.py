@@ -132,6 +132,11 @@ base_tf = tvf.Compose([
 # %%
 # Get VLAD object
 def get_vlad_clusters(domain, pr = gr.Progress()):
+    '''
+    按域加载VLAD聚类中心
+    domain: 场景类型，aerial/indoor/urban
+    pr: 进度条
+    '''
     dm: T2 = str(domain).lower()
     assert dm in DOMAINS, "Invalid domain"
     # Load VLAD cluster centers
@@ -154,6 +159,12 @@ def get_vlad_clusters(domain, pr = gr.Progress()):
 # Get VLAD descriptors
 @torch.no_grad()
 def get_descs(imgs_batch, pr = gr.Progress()):
+    '''
+    提取每张图的 dino v2 patch 描述子
+    imgs_batch: 用户上传的图像列表
+    pr: 进度条
+    return: 描述子列表和状态消息
+    '''
     imgs_batch: List[np.ndarray] = imgs_batch
     pr(0, desc="Extracting descriptors")
     patch_descs = []
@@ -193,6 +204,9 @@ def get_descs(imgs_batch, pr = gr.Progress()):
 # %%
 # Assign VLAD clusters (descriptor assignment)
 def assign_vlad(patch_descs, vlad, pr = gr.Progress()):
+    '''
+    对 patch 做聚类分配
+    '''
     vlad: VLAD = vlad
     img_patch_descs = [pd["descs"] for pd in patch_descs]
     pr(0, desc="Assigning VLAD clusters")
@@ -219,6 +233,9 @@ def assign_vlad(patch_descs, vlad, pr = gr.Progress()):
 # Cluster assignments to images
 def get_ca_images(desc_assignments, patch_descs, alpha,
             pr = gr.Progress()):
+    '''
+    将聚类标签着色并与原图融合
+    '''
     if desc_assignments is None or len(desc_assignments) == 0:
         if not 0 <= alpha <= 1:
             return None, f"Invalid alpha value: {alpha} (should be "\
@@ -255,6 +272,9 @@ def get_ca_images(desc_assignments, patch_descs, alpha,
 # %%
 # Get GeM descriptors from cache
 def get_gem_descs_cache(use_d, pr = gr.Progress()):
+    '''
+    从缓存取基础 GeM 描述子
+    '''
     use_d: List[str] = use_d
     if len(use_d) == 0:
         return "Select at least one domain", None
@@ -290,6 +310,9 @@ def get_gem_descs_cache(use_d, pr = gr.Progress()):
 # %%
 # Get GeM pooled features of the uploaded images
 def get_add_gem_descs(imgs_batch, gem_descs, pr = gr.Progress()):
+    '''
+    对用户图提 GeM 并拼接
+    '''
     imgs_batch: List[np.ndarray] = imgs_batch
     gem_descs: dict = gem_descs
     pr(0, desc="Extracting GeM descriptors")
@@ -339,6 +362,9 @@ def get_add_gem_descs(imgs_batch, gem_descs, pr = gr.Progress()):
 # %%
 # Apply tSNE to the GeM descriptors
 def get_tsne_fm_gem(gem_descs, pr = gr.Progress()):
+    '''
+    跑tSNE得到2D投影点
+    '''
     pr(0, desc="Applying tSNE to GeM descriptors")
     desc_all: np.ndarray = gem_descs["descs"]   # [n, d_dim]
     labels_all: List[str] = gem_descs["labels"] # [n]
@@ -359,6 +385,9 @@ def get_tsne_fm_gem(gem_descs, pr = gr.Progress()):
 # %%
 # Plot tSNE to matplotlib figure
 def plot_tsne(tsne_pts):
+    '''
+    绘制散点图
+    '''
     colors = {
         "aerial": (80/255,  0/255,  80/255),
         "indoor": ( 0/255, 76/255, 204/255),

@@ -3,6 +3,7 @@
 
 # %%
 import os
+import hashlib
 import numpy as np
 import einops as ein
 import torch
@@ -10,6 +11,11 @@ from torch import nn
 from torch.nn import functional as F
 import fast_pytorch_kmeans as fpk
 from typing import Literal, Union, List
+
+
+def _vlad_cache_file_stem(cache_id: str) -> str:
+    """Windows-safe cache filenames (cache_id may contain D:, \\, ...)."""
+    return hashlib.sha256(cache_id.encode("utf-8")).hexdigest()
 
 
 # %%
@@ -29,6 +35,10 @@ od_down_links = {
 _DINO_V2_MODELS = Literal["dinov2_vits14", "dinov2_vitb14", \
                         "dinov2_vitl14", "dinov2_vitg14"]
 _DINO_FACETS = Literal["query", "key", "value", "token"]
+# Pin ref: upstream main uses PEP604 unions (Py>=3.10); this commit runs on 3.9.
+# Hub's default validation only lists branches/tags, not arbitrary SHAs — use skip_validation.
+_DINO_HUB_REPO = "facebookresearch/dinov2:81b2b6419385a321287de91e00282ef7cbd26f94"
+
 class DinoV2ExtractFeatures:
     """
         Extract features from an intermediate layer in Dino-v2
@@ -50,7 +60,8 @@ class DinoV2ExtractFeatures:
         """
         self.vit_type: str = dino_model
         self.dino_model: nn.Module = torch.hub.load(
-                'facebookresearch/dinov2', dino_model)
+                _DINO_HUB_REPO, dino_model, trust_repo=True,
+                skip_validation=True)
         self.device = torch.device(device)
         self.dino_model = self.dino_model.eval().to(self.device)
         self.layer: int = layer
@@ -98,7 +109,8 @@ class DinoV2ExtractFeatures:
         return res
     
     def __del__(self):
-        self.fh_handle.remove()
+        if getattr(self, "fh_handle", None) is not None:
+            self.fh_handle.remove()
 
 
 # %%
@@ -214,15 +226,16 @@ class VLAD:
         if isinstance(cache_ids, str):
             cache_ids = [cache_ids]
         for cache_id in cache_ids:
+            stem = _vlad_cache_file_stem(cache_id)
             if not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_r.pt"):
+                    f"{self.cache_dir}/{stem}_r.pt"):
                 return False
             if self.vlad_mode == "hard" and not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_l.pt") and not \
+                    f"{self.cache_dir}/{stem}_l.pt") and not \
                         only_residuals:
                 return False
             if self.vlad_mode == "soft" and not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_s.pt") and not \
+                    f"{self.cache_dir}/{stem}_s.pt") and not \
                         only_residuals:
                 return False
         return True
@@ -320,18 +333,19 @@ class VLAD:
         residuals = self.generate_res_vec(query_descs, cache_id)
         # Un-normalized VLAD vector: [c*d,]
         un_vlad = torch.zeros(self.num_clusters * self.desc_dim)
+        _stem = _vlad_cache_file_stem(cache_id) if cache_id else None
         if self.vlad_mode == 'hard':
             # Get labels for assignment of descriptors
             if cache_id is not None and self.can_use_cache_vlad() \
                     and os.path.isfile(
-                        f"{self.cache_dir}/{cache_id}_l.pt"):
+                        f"{self.cache_dir}/{_stem}_l.pt"):
                 labels = torch.load(
-                        f"{self.cache_dir}/{cache_id}_l.pt")
+                        f"{self.cache_dir}/{_stem}_l.pt")
             else:
                 labels = self.kmeans.predict(query_descs)   # [q]
                 if cache_id is not None and self.can_use_cache_vlad():
                     torch.save(labels, 
-                            f"{self.cache_dir}/{cache_id}_l.pt")
+                            f"{self.cache_dir}/{_stem}_l.pt")
             # Create VLAD from residuals and labels
             used_clusters = set(labels.numpy())
             for k in used_clusters:
@@ -345,9 +359,9 @@ class VLAD:
             # Cosine similarity: 1 = close, -1 = away
             if cache_id is not None and self.can_use_cache_vlad() \
                     and os.path.isfile(
-                        f"{self.cache_dir}/{cache_id}_s.pt"):
+                        f"{self.cache_dir}/{_stem}_s.pt"):
                 soft_assign = torch.load(
-                        f"{self.cache_dir}/{cache_id}_s.pt")
+                        f"{self.cache_dir}/{_stem}_s.pt")
             else:
                 cos_sims = F.cosine_similarity( # [q, c]
                         ein.rearrange(query_descs, "q d -> q 1 d"), 
@@ -357,7 +371,7 @@ class VLAD:
                         dim=1)
                 if cache_id is not None and self.can_use_cache_vlad():
                     torch.save(soft_assign, 
-                            f"{self.cache_dir}/{cache_id}_s.pt")
+                            f"{self.cache_dir}/{_stem}_s.pt")
             # Soft assignment scores (as probabilities): [q, c]
             for k in range(0, self.num_clusters):
                 w = ein.rearrange(soft_assign[:, k], "q -> q 1 1")
@@ -430,10 +444,11 @@ class VLAD:
         assert self.kmeans is not None
         assert self.c_centers is not None
         # Compute residuals (all query to cluster): [q, c, d]
+        _stem = _vlad_cache_file_stem(cache_id) if cache_id else None
         if cache_id is not None and self.can_use_cache_vlad() and \
-                os.path.isfile(f"{self.cache_dir}/{cache_id}_r.pt"):
+                os.path.isfile(f"{self.cache_dir}/{_stem}_r.pt"):
             residuals = torch.load(
-                    f"{self.cache_dir}/{cache_id}_r.pt")
+                    f"{self.cache_dir}/{_stem}_r.pt")
         else:
             if type(query_descs) == np.ndarray:
                 query_descs = torch.from_numpy(query_descs)\
@@ -443,13 +458,8 @@ class VLAD:
             residuals = ein.rearrange(query_descs, "q d -> q 1 d") \
                     - ein.rearrange(self.c_centers, "c d -> 1 c d")
             if cache_id is not None and self.can_use_cache_vlad():
-                cid_dir = f"{self.cache_dir}/"\
-                        f"{os.path.split(cache_id)[0]}"
-                if not os.path.isdir(cid_dir):
-                    os.makedirs(cid_dir)
-                    print(f"Created directory: {cid_dir}")
                 torch.save(residuals, 
-                        f"{self.cache_dir}/{cache_id}_r.pt")
+                        f"{self.cache_dir}/{_stem}_r.pt")
         # print("residuals",residuals.shape)
         return residuals
 

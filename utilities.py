@@ -14,15 +14,35 @@ import faiss
 import faiss.contrib.torch_utils
 import random
 import os
+import hashlib
 from PIL import Image
 from sklearn.decomposition import PCA
 from typing import Union, List, Tuple, Literal
 
 import matplotlib.pyplot as plt
 
+
+def _vlad_cache_file_stem(cache_id: str) -> str:
+    """
+    Stable, Windows-safe filename stem for VLAD per-image cache.
+    ``cache_id`` may contain drive letters (D:), backslashes, etc.
+    """
+    return hashlib.sha256(cache_id.encode("utf-8")).hexdigest()
+
+
 # %% ---------------- Dataset Utilities ----------------
 # Abstract class (parent) for all custom datasets
 class CustomDataset:
+    '''
+    VPR数据集基类, 子类应提供 
+    images_paths, soft_positives_per_query, database_num, queries_num,
+    可选 self._imgs_level
+
+    get_image_paths、get_positives、__len__ 通过 hasattr 判断；缺属性就 NotImplementedError，相当于运行时才检查是否实现完整
+
+    Laurel、Hawkins、Gardens、VPAir 等直接继承 CustomDataset; 
+    Oxford、Baidu_Dataset 则是 torch.utils.data.Dataset 与 CustomDataset 的多重继承
+    '''
     def __init__(self) -> None:
         # Required properties
         self.database_num = None    # Number of database items
@@ -78,6 +98,7 @@ class CustomDataset:
 # Convert to numpy
 def to_np(x, ret_type=float) -> np.ndarray:
     """
+        把任意输入x转成 numpy.ndarray, 并统一成 ret_type 类型
         Converts 'x' to numpy object of `dtype` as 'ret_type'
         
         Parameters:
@@ -116,13 +137,17 @@ def to_pil_list(x) -> List[Image.Image]:
         return x    # Passthrough
     else:
         x = to_np(x)
+
+    # 如果 x 是单张图，转成 [1, C, H, W] 格式
     if len(x.shape) == 3:
         x = x[np.newaxis, ...]  # Now len(x.shape) is 4
+    
     imgs_pil = []
     for x_img in x:
+        # 如果 x_img 是 [C, H, W] 格式，转成 [H, W, C] 格式
         if x_img.shape[0] in [1, 3]:    # [C, H, W] format
             x_img = x_img.transpose(1, 2, 0)    # Now [H, W, C]
-        # Normalize image
+        # Normalize image 归一化到 [0, 255]
         x_norm = (x_img - x_img.min())/(x_img.max() - x_img.min())
         x_pil = Image.fromarray((x_norm * 255).astype(np.uint8))
         imgs_pil.append(x_pil)
@@ -133,21 +158,23 @@ def to_pil_list(x) -> List[Image.Image]:
 _VIT_FACETS = Literal["query", "key", "value", "token"]
 class CosPlaceViTExtractFeatures:
     """
+        从 CosPlace 用的 ViT 里抽中间层特征的包装类
         Extract features from an intermediate layer in CosPlace.
     """
     def __init__(self, ckpt_path: str, layer: int, facet: _VIT_FACETS,
                 use_cls: bool=False, norm_descs: bool=True,
                 device="cpu") -> None:
         """
+            按默认 config 建 ViT → 加载权重 → 在指定层、指定 facet 上注册一个 forward hook，并把 _hook_out 初始化为 None，供前向时写入特征
             Parameters:
-            - ckpt_path: str    Checkpoint path
-            - layer: int        Layer number
-            - facet: str        Facet to use
+            - ckpt_path: str    Checkpoint path 本地权重文件
+            - layer: int        Layer number 必须是 0 … L-1 的有效下标
+            - facet: str        Facet to use 决定 hook 挂在整层输出还是 attention 里 Q/K/V 子模块上
             - use_cls: bool     If True, the CLS token is retained
             - norm_descs: bool  If True, normalize patch descriptors
             - device: Union[torch.device, str]
         """
-        cfg = hft.ViTConfig()
+        cfg = hft.ViTConfig() # VIT 默认配置
         self.ckpt_path = ckpt_path
         assert os.path.isfile(self.ckpt_path), "Checkpoint not found"
         self.device = torch.device(device)
@@ -162,6 +189,7 @@ class CosPlaceViTExtractFeatures:
         self.norm_descs = norm_descs
         # Create hook
         if self.facet == "token":
+            # hook 在该 encoder block 的输出上
             self.hook_handle = self.model.encoder.layer[self.layer]\
                     .register_forward_hook(self\
                         ._generate_forward_hook(self.facet))
@@ -183,6 +211,9 @@ class CosPlaceViTExtractFeatures:
         self._hook_out = None
     
     def _generate_forward_hook(self, facet: _VIT_FACETS):
+        '''
+        注册 forward hook 的工厂函数，传 facet 决定挂哪个分支
+        '''
         def _forward_hook(module, inputs, output):
             if facet == "token":   # It's a tuple of len = 1
                 self._hook_out = output[0]
@@ -196,7 +227,9 @@ class CosPlaceViTExtractFeatures:
             - img: torch.Tensor     Input image
         """
         with torch.no_grad():
+            # 每次调用前清空，避免误用上一次的缓存
             self._hook_out: torch.Tensor = None
+            # forward 一次，得到该图的特征
             res = self.model(img)
             assert self._hook_out is not None, "No data from hook"
             if self.use_cls:
@@ -204,10 +237,12 @@ class CosPlaceViTExtractFeatures:
             else:
                 res = self._hook_out[:, 1:, ...]
         if self.norm_descs:
+            # 最后一维归一化
             res = F.normalize(res, dim=-1)
         return res
     
     def __del__(self):
+        # 析构时会调用，把之前在 __init__ 里注册的 forward hook 卸掉
         self.hook_handle.remove()
 
 
@@ -216,8 +251,14 @@ class CosPlaceViTExtractFeatures:
 _DINO_V2_MODELS = Literal["dinov2_vits14", "dinov2_vitb14", \
                         "dinov2_vitl14", "dinov2_vitg14"]
 _DINO_FACETS = Literal["query", "key", "value", "token"]
+# Pin ref: upstream main uses PEP604 unions (Py>=3.10); this commit runs on 3.8/3.9.
+# Hub's default validation only lists branches/tags, not arbitrary SHAs — use skip_validation.
+_DINO_HUB_REPO = "facebookresearch/dinov2:81b2b6419385a321287de91e00282ef7cbd26f94"
+
 class DinoV2ExtractFeatures:
     """
+        从 Meta DINOv2 ViT 的指定 block里抽中间特征, 
+        用 torch.hub.load(固定 commit 的 facebookresearch/dinov2, ...) 拉模型, eval() 并放到 device
         Extract features from an intermediate layer in Dino-v2
     """
     def __init__(self, dino_model: _DINO_V2_MODELS, layer: int, 
@@ -237,16 +278,21 @@ class DinoV2ExtractFeatures:
         """
         self.vit_type: str = dino_model
         self.dino_model: nn.Module = torch.hub.load(
-                'facebookresearch/dinov2', dino_model)
+                _DINO_HUB_REPO, dino_model, trust_repo=True,
+                skip_validation=True)
         self.device = torch.device(device)
         self.dino_model = self.dino_model.eval().to(self.device)
         self.layer: int = layer
         self.facet = facet
         if self.facet == "token":
+            # hook 注册在 blocks[layer] 整块的 forward 输出上，
+            # self._hook_out 就是该层输出的 hidden states（一般为 [B, 1+N_patches, C]）
             self.fh_handle = self.dino_model.blocks[self.layer].\
                     register_forward_hook(
                             self._generate_forward_hook())
         else:
+            # "query" / "key" / "value"：hook 注册在 blocks[layer].attn.qkv 这一层 融合的 Linear 上。
+            # 输出通常是 [B, N, 3·D]（Q、K、V 在最后一维拼在一起），在 __call__ 里按 facet 切成三段：
             self.fh_handle = self.dino_model.blocks[self.layer].\
                     attn.qkv.register_forward_hook(
                             self._generate_forward_hook())
@@ -256,6 +302,9 @@ class DinoV2ExtractFeatures:
         self._hook_out = None
     
     def _generate_forward_hook(self):
+        '''
+        注册 forward hook 的工厂函数，把输出写到 self._hook_out
+        '''
         def _forward_hook(module, inputs, output):
             self._hook_out = output
         return _forward_hook
@@ -272,6 +321,7 @@ class DinoV2ExtractFeatures:
             else:
                 res = self._hook_out[:, 1:, ...]
             if self.facet in ["query", "key", "value"]:
+                # 按 facet 对最后一维切成三段
                 d_len = res.shape[2] // 3
                 if self.facet == "query":
                     res = res[:, :, :d_len]
@@ -285,7 +335,8 @@ class DinoV2ExtractFeatures:
         return res
     
     def __del__(self):
-        self.fh_handle.remove()
+        if getattr(self, "fh_handle", None) is not None:
+            self.fh_handle.remove()
 
 
 # %% -------------- MAE Utilities (Position embedding) --------------
@@ -308,6 +359,7 @@ class DinoV2ExtractFeatures:
 # --------------------------------------------------------
 def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False):
     """
+    三角函数位置编码
     grid_size: int of the grid height and width
     return:
     pos_embed: [grid_size*grid_size, embed_dim] or [1+grid_size*grid_size, embed_dim] (w/ or w/o cls_token)
@@ -362,6 +414,11 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
 # DeiT: https://github.com/facebookresearch/deit
 # --------------------------------------------------------
 def interpolate_pos_embed(model, checkpoint_model):
+    '''
+        来自 DeiT 类 ViT 的常见做法（注释里写了 DeiT）：在 换输入分辨率 / patch 网格 时，
+        不把整张 pos_embed 丢掉重训练，而是用插值法在 patch 网格上重算.
+        只对 patch 位置那一截做二维双三次插值，使旧检查点能接到 新 num_patches 的模型上
+    '''
     if 'pos_embed' in checkpoint_model:
         pos_embed_checkpoint = checkpoint_model['pos_embed']
         embedding_size = pos_embed_checkpoint.shape[-1]
@@ -393,6 +450,8 @@ def get_top_k_recall(top_k: List[int], db: torch.Tensor,
         use_percentage: bool=True, sub_sample_db: int=1, 
         sub_sample_qu: int=1) -> Tuple[np.ndarray, np.ndarray, dict]:
     """
+        在数据库描述子db与查询描述子qu上做最邻近检索，用FAISS取每个query的top-k,再按照gt_pos给的真值正样本计算Recall@K
+
         Given a database and query (or queries), get the top 'k'
         retrievals (closest in database for each query) as indices (in
         database), distances, and recalls.
@@ -400,22 +459,30 @@ def get_top_k_recall(top_k: List[int], db: torch.Tensor,
         Parameters:
         - top_k:    List of 'k' values for recall calculation. Eg:
                     `list(range(1, 11))`.
-        - db:       Database descriptors of shape [n_db, d_dim].
+        - db:       Database descriptors of shape [n_db, d_dim]. 数据库描述子
         - qu:       Query descriptors of shape [n_qu, d_dim]. If only
-                    one query (n_qu = 1), then shape [d_dim].
+                    one query (n_qu = 1), then shape [d_dim]. 查询描述子
         - gt_pos:   Ground truth for retrievals. Should be object type
                     with gt_pos[i] having true database items 
                     (indices) for the query 'i' (in `qu`).
+                    真值：第 i 个 query 对应 gt_pos[i]，里面是正确库样本在 db 里的下标
         - method:   Method for faiss search. In {'cosine', 'l2'}.
+                    'cosine' 用 FAISS 内积索引（配合 L2 归一化等价余弦）；'l2' 用欧氏距离
         - norm_descs:   If True, the descriptors are normalized in 
                         function.
+                        为 True 时在函数内对 db、qu 做 L2 归一化（再交给 FAISS）
         - use_gpu:  True if indexing (search) should be on GPU.
+                    为 True 时在 GPU 上做 FAISS 索引（否则在 CPU）
         - use_percentage:   If True, the recalls are returned as a
                             percentage (of queries resolved).
+                            True 时 recall 按 query 比例（命中数 / query 数）；False 时返回 命中次数
         - sub_sample_db:    Sub-sample database samples from the
                             ground truth 'gt_pos'
+                            与 下采样后的库索引 对齐：检索到的下标会乘上这个因子再和 gt_pos 比
+                            （见实现里 qu_retr * sub_sample_db）
         - sub_sample_qu:    Sub-sample query samples from the ground
                             truth 'gt_pos'
+                            与 下采样后的 query 对齐：取真值时用 gt_pos[i_qu * sub_sample_qu]
         
         Returns:
         - distances:    The distances of queries to retrievals. The
@@ -437,6 +504,7 @@ def get_top_k_recall(top_k: List[int], db: torch.Tensor,
         qu = F.normalize(qu)
     D = db.shape[1]
     if method == "cosine":
+        # FAISS（Facebook AI Similarity Search）把大量高维向量放进索引里，快速找出与查询向量最相近的若干个（Top‑k）
         index = faiss.IndexFlatIP(D)
     elif method == "l2":
         index = faiss.IndexFlatL2(D)
@@ -446,9 +514,9 @@ def get_top_k_recall(top_k: List[int], db: torch.Tensor,
         res = faiss.StandardGpuResources()
         index = faiss.index_cpu_to_gpu(res, 0 , index)
     # Get the max(top-k) retrieval, then traverse list
-    index.add(db)
-    distances, indices = index.search(qu, max(top_k))
-    recalls = dict(zip(top_k, [0]*len(top_k)))
+    index.add(db) # 把数据库向量加入索引
+    distances, indices = index.search(qu, max(top_k)) # 对每个查询向量 qu，在索引里找 max(top_k) 个最近邻
+    recalls = dict(zip(top_k, [0]*len(top_k))) # 初始化 Recall@K 字典
     # print(qu.shape,indices.shape)
     for i_qu, qu_retr in enumerate(indices):
         for i_rec in top_k:
@@ -474,6 +542,7 @@ def get_top_k_recall(top_k: List[int], db: torch.Tensor,
 def pad_img(img: np.ndarray, padding:int, color:tuple=(0, 0, 0)) \
         -> np.ndarray:
     """
+        在numpy图像四周加一圈 padding 像素
         Pad an image with 'padding' along each side (height and width)
         and fill the padding with 'color'.
         
@@ -504,6 +573,7 @@ def pad_img(img: np.ndarray, padding:int, color:tuple=(0, 0, 0)) \
 # Set a seed value
 def seed_everything(seed=42):
     """
+        设置 torch 和 numpy 的 `seed` 值。同时开启 cudnn 的确定性执行，方便实验复现
         Set the `seed` value for torch and numpy seeds. Also turns on
         deterministic execution for cudnn.
         
@@ -524,6 +594,7 @@ def reduce_pca(train_descs: np.ndarray, test_descs: np.ndarray,
             svd_solver:str='full', whitening:bool=False) \
                 -> Tuple[np.ndarray, np.ndarray]:
     """
+        用 sklearn 的 PCA 把 训练 / 测试描述子从原始维度 n_o 压到 lower_dim
         Reduce the dimensionality of the training and test dataset
         using Principal Component Analysis (implementation from 
         sklearn.decomposition). The test set is reduced by using the
@@ -532,7 +603,7 @@ def reduce_pca(train_descs: np.ndarray, test_descs: np.ndarray,
         Parameters:
         - train_descs:  Training descriptors of shape [n_tr, n_o]
         - test_descs:   Test set descriptors of shape [n_ts, n_o]
-        - lower_dim:    The number of components in the PCA (after
+        - lower_dim:    PCA的目标维度 The number of components in the PCA (after
                         dimensionality reduction), `l_dim`.
         - low_factor:   The percentage of (eigen)basis vectors to take
                         from the lower end of the eigenvectors (
@@ -559,10 +630,14 @@ def reduce_pca(train_descs: np.ndarray, test_descs: np.ndarray,
     out_train_descs: np.ndarray = None
     out_test_descs: np.ndarray = None
     if low_factor == 0.0:   # Direct downsample
+        # 保留方差最大的前 lower_dim 个主成分，svd_solver svd求解方式；
+        # whiten=whitening：为 True 时，在主成分空间再做缩放，使各分量方差接近 1（白化）
         pca = PCA(lower_dim, svd_solver=svd_solver, whiten=whitening)
-        out_train_descs = pca.fit_transform(train_descs)
-        out_test_descs = pca.transform(test_descs)
+        out_train_descs = pca.fit_transform(train_descs) # 在训练集上做 PCA 拟合，
+        out_test_descs = pca.transform(test_descs) # 在测试集上做 PCA 变换
     else:
+        # 在 非标准 PCA 路径里：必要时先做 中间维 fallback 投影，
+        # 再在当前特征空间里 拟合全维 PCA，并取 前 _up 个 + 后 _down 个 主方向拼成投影矩阵
         n_samples, n_components = train_descs.shape
         if n_samples < n_components:
             print(f"Too few samples, fallback to {fallback}d first")
@@ -590,10 +665,16 @@ def reduce_pca(train_descs: np.ndarray, test_descs: np.ndarray,
 def concat_desc_dists_clusters(cluster_centers: torch.Tensor, \
         descs: torch.Tensor) -> torch.Tensor:
     """
+        把 每个描述子 相对 K 个聚类中心 的 残差向量 做成 一条长向量（长度 k × d）
         Do concatenation of descriptor distances from the cluster 
         centers. Performs the following steps:
+        1. 计算每个描述子 相对 K 个聚类中心 的 残差向量
+        2. 对每个描述子的每个聚类中心残差向量 做 内归一化（L2 范数）
+        3. 把所有描述子的每个聚类中心残差向量 拼接成一条长向量（长度 n × k × d）
+        4. 对拼接后的长向量 做 外归一化（L2 范数）
+
         1. Calculate the distance vector  of each descriptor from each
-            cluster center. 
+            cluster center.
         2. Normalize this distance vector (for each descriptor's each
             cluster center measurement) like intra-normalization.
         3. Concatenate the cluster center distance vectors across all
@@ -601,11 +682,11 @@ def concat_desc_dists_clusters(cluster_centers: torch.Tensor, \
         4. Normalize this concatenated vector (per descriptor).
         
         Parameters:
-        - cluster_centers:      (k, d) shape cluster centers
-        - descs:            (n, d) shape descriptors
+        - cluster_centers:      (k, d) shape cluster centers k个中心，每维d
+        - descs:            (n, d) shape descriptors n个描述子，每维d
         
         Returns:
-        - ncat_vects:   (n, (k*d)) shape pooled descriptors
+        - ncat_vects:   (n, (k*d)) shape pooled descriptors n个描述子，每维k*d
     """
     assert type(cluster_centers) == type(descs) == torch.Tensor
     # Difference of all descriptors with cluster centers: (n, k, d)
@@ -623,31 +704,32 @@ def concat_desc_dists_clusters(cluster_centers: torch.Tensor, \
 # VLAD global descriptor implementation
 class VLAD:
     """
+        VLAD全局描述子的实现。给定数据库和查询描述子，生成 VLAD 全局描述子
         An implementation of VLAD algorithm given database and query
         descriptors.
         
         Constructor arguments:
-        - num_clusters:     Number of cluster centers for VLAD
+        - num_clusters:     Number of cluster centers for VLAD k个中心
         - desc_dim:         Descriptor dimension. If None, then it is
-                            inferred when running `fit` method.
+                            inferred when running `fit` method. 描述子维度
         - intra_norm:       If True, intra normalization is applied
-                            when constructing VLAD
+                            when constructing VLAD 每个簇的残差和是否在写入 VLAD 前做内归一化
         - norm_descs:       If True, the given descriptors are 
                             normalized before training and predicting 
                             VLAD descriptors. Different from the
-                            `intra_norm` argument.
+                            `intra_norm` argument. 描述子是否在训练和预测 VLAD 前做归一化
         - dist_mode:        Distance mode for KMeans clustering for 
                             vocabulary (not residuals). Must be in 
-                            {'euclidean', 'cosine'}.
+                            {'euclidean', 'cosine'}. 聚类中心距离度量方式，欧式距离或余弦距离
         - vlad_mode:        Mode for descriptor assignment (to cluster
                             centers) in VLAD generation. Must be in
-                            {'soft', 'hard'}
+                            {'soft', 'hard'} 描述子分配方式，软分配或硬分配
         - soft_temp:        Temperature for softmax (if 'vald_mode' is
-                            'soft') for assignment
+                            'soft') for assignment 软分配的温度参数
         - cache_dir:        Directory to cache the VLAD vectors. If
                             None, then no caching is done. If a str,
                             then it is assumed as the folder path. Use
-                            absolute paths.
+                            absolute paths.缓存目录；None 表示不写盘。存在则可能 直接读中心 或 复用残差/标签
         
         Notes:
         - Arandjelovic, Relja, and Andrew Zisserman. "All about VLAD."
@@ -711,6 +793,7 @@ class VLAD:
                 cache_ids: Union[List[str], str, None],
                 only_residuals: bool=False) -> bool:
         """
+            检查给定的 cache IDs 是否存在缓存目录中，并返回 True
             Checks if the given cache IDs exist in the cache directory
             and returns True if all of them exist.
             The cache is stored in the following files:
@@ -732,15 +815,16 @@ class VLAD:
         if isinstance(cache_ids, str):
             cache_ids = [cache_ids]
         for cache_id in cache_ids:
+            stem = _vlad_cache_file_stem(cache_id)
             if not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_r.pt"):
+                    f"{self.cache_dir}/{stem}_r.pt"):
                 return False
             if self.vlad_mode == "hard" and not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_l.pt") and not \
+                    f"{self.cache_dir}/{stem}_l.pt") and not \
                         only_residuals:
                 return False
             if self.vlad_mode == "soft" and not os.path.exists(
-                    f"{self.cache_dir}/{cache_id}_s.pt") and not \
+                    f"{self.cache_dir}/{stem}_s.pt") and not \
                         only_residuals:
                 return False
         return True
@@ -748,6 +832,7 @@ class VLAD:
     # Generate cluster centers
     def fit(self, train_descs: Union[np.ndarray, torch.Tensor, None]):
         """
+            用训练描述子学VLAD的聚类中心(词典)或者从缓存中直接读中心
             Using the training descriptors, generate the cluster 
             centers (vocabulary). Function expects all descriptors in
             a single list (see `fit_and_generate` for a batch of 
@@ -774,6 +859,7 @@ class VLAD:
                 self.desc_dim = self.c_centers.shape[1]
                 print(f"Desc dim set to {self.desc_dim}")
         else:
+            # 无可用缓存
             if train_descs is None:
                 raise ValueError("No training descriptors given")
             if type(train_descs) == np.ndarray:
@@ -782,8 +868,10 @@ class VLAD:
             if self.desc_dim is None:
                 self.desc_dim = train_descs.shape[1]
             if self.norm_descs:
+                # 对训练描述子做归一化
                 train_descs = F.normalize(train_descs)
-            self.kmeans.fit(train_descs)
+
+            self.kmeans.fit(train_descs) # 用 KMeans 拟合聚类中心
             self.c_centers = self.kmeans.centroids
             if self.cache_dir is not None:
                 print("Caching cluster centers")
@@ -794,6 +882,7 @@ class VLAD:
                 train_descs: Union[np.ndarray, torch.Tensor]) \
                 -> torch.Tensor:
         """
+            用所有训练图上的局部描述子 拟合 VLAD 词典（聚类中心），再对每一张训练图分别生成 VLAD 全局向量
             Given a batch of descriptors over images, `fit` the VLAD
             and generate the global descriptors for the training
             images. Use only when there are a fixed number of 
@@ -810,15 +899,22 @@ class VLAD:
             - train_vlads:  The VLAD vectors of all training images.
                             Shape: [num_imgs, num_clusters*desc_dim]
         """
-        # Generate vocabulary
+        # Generate vocabulary rearrange: 重排列 N = n * k
         all_descs = ein.rearrange(train_descs, "n k d -> (n k) d")
+        # 在这 N 条描述子上训练 KMeans，得到 c_centers
         self.fit(all_descs)
         # For each image, stack VLAD
+        # for tr in train_descs [N, k, d]，每个 tr形状是 [k, d]
+        # self.generate(tr):算相对各聚类中心的残差->把残差累加成VLAD->归一化 [1, k*d]
+        # torch.stack: 把 [1, k*d] 收尾相接
         return torch.stack([self.generate(tr) for tr in train_descs])
     
     def generate(self, query_descs: Union[np.ndarray, torch.Tensor],
                 cache_id: Union[str, None]=None) -> torch.Tensor:
         """
+            给一张图上的局部描述子，得到聚合后的VLAD全局向量
+            -> 使用前先 fit 拟合词典，或者从缓存中读词典
+            -> VLAD全局向量 对应单张图
             Given the query descriptors, generate a VLAD vector. Call
             `fit` before using this method. Use this for only single
             images and with descriptors stacked. Use function
@@ -835,22 +931,25 @@ class VLAD:
             Returns:
             - n_vlas:   Normalized VLAD: [num_clusters*desc_dim]
         """
+        # generate_res_vec：得到每张局部描述相对 所有 K 个中心 的残差 residuals [q, k, d]
         residuals = self.generate_res_vec(query_descs, cache_id)
         # Un-normalized VLAD vector: [c*d,]
         un_vlad = torch.zeros(self.num_clusters * self.desc_dim)
+        _stem = _vlad_cache_file_stem(cache_id) if cache_id else None
         if self.vlad_mode == 'hard':
-            # Get labels for assignment of descriptors
+            # Get labels for assignment of descriptors 获取描述子簇标签
             if cache_id is not None and self.can_use_cache_vlad() \
                     and os.path.isfile(
-                        f"{self.cache_dir}/{cache_id}_l.pt"):
+                        f"{self.cache_dir}/{_stem}_l.pt"):
                 labels = torch.load(
-                        f"{self.cache_dir}/{cache_id}_l.pt")
+                        f"{self.cache_dir}/{_stem}_l.pt")
             else:
                 labels = self.kmeans.predict(query_descs)   # [q]
                 if cache_id is not None and self.can_use_cache_vlad():
                     torch.save(labels, 
-                            f"{self.cache_dir}/{cache_id}_l.pt")
+                            f"{self.cache_dir}/{_stem}_l.pt")
             # Create VLAD from residuals and labels
+            #  按簇聚合并写入 un_vlad
             used_clusters = set(labels.numpy())
             for k in used_clusters:
                 # Sum of residuals for the descriptors in the cluster
@@ -863,9 +962,9 @@ class VLAD:
             # Cosine similarity: 1 = close, -1 = away
             if cache_id is not None and self.can_use_cache_vlad() \
                     and os.path.isfile(
-                        f"{self.cache_dir}/{cache_id}_s.pt"):
+                        f"{self.cache_dir}/{_stem}_s.pt"):
                 soft_assign = torch.load(
-                        f"{self.cache_dir}/{cache_id}_s.pt")
+                        f"{self.cache_dir}/{_stem}_s.pt")
             else:
                 cos_sims = F.cosine_similarity( # [q, c]
                         ein.rearrange(query_descs, "q d -> q 1 d"), 
@@ -875,7 +974,7 @@ class VLAD:
                         dim=1)
                 if cache_id is not None and self.can_use_cache_vlad():
                     torch.save(soft_assign, 
-                            f"{self.cache_dir}/{cache_id}_s.pt")
+                            f"{self.cache_dir}/{_stem}_s.pt")
             # Soft assignment scores (as probabilities): [q, c]
             for k in range(0, self.num_clusters):
                 w = ein.rearrange(soft_assign[:, k], "q -> q 1 1")
@@ -885,7 +984,7 @@ class VLAD:
                 if self.intra_norm:
                     cd_sum = F.normalize(cd_sum, dim=0)
                 un_vlad[k*self.desc_dim:(k+1)*self.desc_dim] = cd_sum
-        # Normalize the VLAD vector
+        # Normalize the VLAD vector 归一化
         n_vlad = F.normalize(un_vlad, dim=0)
         return n_vlad
     
@@ -894,6 +993,7 @@ class VLAD:
             cache_ids: Union[List[str], None]=None) \
             -> Union[torch.Tensor, list]:
         """
+            给多张图上的局部描述子，得到聚合后的VLAD全局向量
             Given query descriptors from multiple images, generate
             the VLAD for them.
             
@@ -929,6 +1029,7 @@ class VLAD:
                 query_descs: Union[np.ndarray, torch.Tensor],
                 cache_id: Union[str, None]=None) -> torch.Tensor:
         """
+            给一张图上的局部描述子，得到相对 所有 K 个中心 的残差
             Given the query descriptors, generate a VLAD vector. Call
             `fit` before using this method. Use this for only single
             images and with descriptors stacked. Use function
@@ -947,27 +1048,30 @@ class VLAD:
         """
         assert self.kmeans is not None
         assert self.c_centers is not None
+        # 看能否从缓存中加载残差
         # Compute residuals (all query to cluster): [q, c, d]
+        _stem = _vlad_cache_file_stem(cache_id) if cache_id else None
         if cache_id is not None and self.can_use_cache_vlad() and \
-                os.path.isfile(f"{self.cache_dir}/{cache_id}_r.pt"):
+                os.path.isfile(f"{self.cache_dir}/{_stem}_r.pt"):
             residuals = torch.load(
-                    f"{self.cache_dir}/{cache_id}_r.pt")
+                    f"{self.cache_dir}/{_stem}_r.pt")
         else:
+            # 直接计算残差向量
+            # 在 VLAD.generate_res_vec 里，
+            # 残差就是：每个局部描述子 相对 每一个聚类中心 的差向量，形状 [q, c, d]（q 个描述子、c 个中心、d 维）
             if type(query_descs) == np.ndarray:
                 query_descs = torch.from_numpy(query_descs)\
                     .to(torch.float32)
             if self.norm_descs:
                 query_descs = F.normalize(query_descs)
+            # 把 query_descs 重排列成 [q, 1, d]，然后和 c_centers 重排列成 [1, c, d]，做差
+            # 即第 i 个描述子相对第 j 个中心的残差
             residuals = ein.rearrange(query_descs, "q d -> q 1 d") \
                     - ein.rearrange(self.c_centers, "c d -> 1 c d")
+            # 写入缓存（扁平文件名，避免 Windows 下 cache_id 含 ':' '\\' 导致 mkdir 失败）
             if cache_id is not None and self.can_use_cache_vlad():
-                cid_dir = f"{self.cache_dir}/"\
-                        f"{os.path.split(cache_id)[0]}"
-                if not os.path.isdir(cid_dir):
-                    os.makedirs(cid_dir)
-                    print(f"Created directory: {cid_dir}")
                 torch.save(residuals, 
-                        f"{self.cache_dir}/{cache_id}_r.pt")
+                        f"{self.cache_dir}/{_stem}_r.pt")
         # print("residuals",residuals.shape)
         return residuals
 
